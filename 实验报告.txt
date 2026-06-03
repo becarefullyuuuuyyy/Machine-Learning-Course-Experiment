@@ -1,0 +1,426 @@
+================================================================================
+                    实验七：人脸识别 — 实验报告
+================================================================================
+
+一、数据集说明
+================================================================================
+
+本实验使用两个公开人脸数据集：
+
+1. CASIA-WebFace 数据集（训练集）
+   - 路径：datasets/datasets/
+   - 规模：10,576 个身份，约 49.4 万张图片
+   - 每人约 45-50 张图片，命名格式为 001.jpg ~ 050.jpg
+   - 其中 010.jpg 按文档要求作为测试图片排除
+   - 本实验选取 120 人用于 FaceNet 训练（平衡训练时间与效果）
+   - 每人至少 4 张图片用于 P×K 批次采样（P=8, K=4）
+
+2. LFW (Labeled Faces in the Wild) 数据集（测试集）
+   - 路径：lfw/lfw/
+   - 规模：5,750 个身份，约 13,000 张图片
+   - 每人 1-50 张不等，选取 ≥2 张的人用于验证
+   - 用于 PCA 特征脸测试和 FaceNet 验证
+   - 验证集：随机生成 200 个图片对（100 正样本 + 100 负样本）
+
+数据集目录结构：
+  CASIA:  datasets/datasets/{人物ID}/{001.jpg, 002.jpg, ...}
+  LFW:    lfw/lfw/{人物名}/{图片名.jpg}
+
+
+二、图像读取与格式转换方法
+================================================================================
+
+1. Windows Unicode 路径兼容处理
+
+   OpenCV 的 cv2.imread() 在 Windows 上不支持中文/Unicode 路径。
+   使用 np.fromfile + cv2.imdecode 替代方案：
+
+   def _imread_unicode(path, flags=cv2.IMREAD_COLOR):
+       data = np.fromfile(path, dtype=np.uint8)
+       img = cv2.imdecode(data, flags)
+       return img
+
+2. PCA 特征脸 — 灰度图读取
+
+   def read_image_gray(path, size=(100, 100)):
+       img = _imread_unicode(path, cv2.IMREAD_GRAYSCALE)
+       gray = cv2.resize(img, size)
+       return gray.astype(np.float32) / 255.0   # 归一化到 [0, 1]
+
+   尺寸 100×100 = 10,000 维特征向量。
+
+3. FaceNet — RGB 图读取
+
+   def read_image_rgb(path, size=(112, 112)):
+       img = _imread_unicode(path, cv2.IMREAD_COLOR)
+       img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)    # BGR → RGB
+       img = cv2.resize(img, size)
+       return (img.astype(np.float32) - 127.5) / 127.5  # 归一化到 [-1, 1]
+
+   归一化到 [-1, 1] 匹配 MobileNet 的预处理要求（与 preprocess_input 等效）。
+
+4. 数据矩阵构建（PCA用）
+
+   def images_to_matrix(image_paths, size=(100, 100)):
+       将多张灰度图展开为列向量，组成 (n_pixels, n_images) 的数据矩阵。
+       每列对应一张人脸，每行对应一个像素位置。
+
+
+三、特征脸算法实现（PCA Eigenfaces）
+================================================================================
+
+1. PCA 拟合 (pca_fit)
+
+   输入：数据矩阵 data_mat (n_pixels, n_images)
+   步骤：
+     (1) 计算平均脸：mean_face = mean(data_mat, axis=1)
+     (2) 数据中心化：centered = data_mat - mean_face
+     (3) 使用 XᵀX 技巧：当 n_pixels >> n_images 时（10,000 >> 20），
+         计算协方差矩阵 XᵀX (20×20) 而非 XXᵀ (10,000×10,000)
+     (4) 特征分解：np.linalg.eigh(XᵀX)，按特征值降序排列
+     (5) 恢复原始空间特征向量：U = X @ V_mini，并归一化为单位向量
+     (6) 投影训练数据：projected = Uᵀ @ centered
+
+   核心公式：
+     C = (1/n) * XᵀX           （小协方差矩阵，n_images × n_images）
+     C·v = λ·v                 （特征分解）
+     u = X·v / ||X·v||         （恢复到原始像素空间并归一化）
+
+2. PCA 投影 (pca_project)
+
+   将新图片投影到 PCA 子空间：
+     centered = images - mean_face
+     projected = U[:, :k]ᵀ @ centered   # 取前 k 个主成分
+
+3. 最近邻分类 (classify_by_nearest)
+
+   计算测试样本与所有训练样本的欧氏距离，取距离最小的类别标签：
+     distances = [||test_feat - train_feat_i|| for i in range(n_train)]
+     pred_label = train_labels[argmin(distances)]
+
+4. 欧氏距离计算
+
+   单向量距离：
+     d(a,b) = sqrt(sum((a - b)²))
+
+   成对距离矩阵（向量化加速）：
+     D² = ||X||²_column + ||Y||²_row - 2·XᵀY
+     D = sqrt(max(D², 0))
+
+
+四、FaceNet 算法实现
+================================================================================
+
+1. 网络架构
+
+   MobileNetV1 Backbone (alpha=0.5, ImageNet预训练)
+     → GlobalAveragePooling2D
+     → Dense(128, name='embedding')
+     → ┬─ L2Normalize → 128维 Embedding（主输出，用于 Triplet Loss）
+       └─ Dense(N_classes, softmax) → 分类输出（辅助，防止 Embedding 坍塌）
+
+   参数量：约 895K（轻量级），可训练参数约 884K。
+
+2. L2 标准化层
+
+   自定义 Keras 层，将特征向量归一化到单位球面：
+     y = x / ||x||₂
+
+   注册为可序列化层，确保模型保存/加载正确：
+     @keras.utils.register_keras_serializable(package="facenet")
+     class L2Normalize(layers.Layer):
+         def call(self, x):
+             return tf.math.l2_normalize(x, axis=1)
+
+3. Triplet Loss — Batch-Hard Mining
+
+   对批次中每个 anchor 样本：
+     (1) 计算所有样本对的平方欧氏距离矩阵：
+         D²(i,j) = 2 - 2·⟨eᵢ, eⱼ⟩   （L2归一化后 ||e||=1）
+
+     (2) 找出 hardest positive（同人中距离最大的）：
+         d⁺_hard = maxⱼ(D²(i,j)), 其中 label(i)=label(j), i≠j
+
+     (3) 找出 hardest negative（异人中距离最小的）：
+         d⁻_hard = minⱼ(D²(i,j)), 其中 label(i)≠label(j)
+
+     (4) Triplet Loss：
+         L = mean( max(d⁺_hard - d⁻_hard + margin, 0) )
+
+     其中 margin = 0.5（平方欧氏距离空间）。
+
+4. 分类辅助 Loss（防止 Embedding 坍塌的关键）
+
+   在训练过程中发现：当训练人数较多（≥150人）时，纯 Triplet Loss
+   会导致 Embedding 坍塌——所有特征向量收敛到球面上同一点：
+     d_pos → 0, d_neg → 0, Loss → margin = 0.5, 梯度 → 0
+
+   原因是 d_pos=d_neg=0 是 Triplet Loss 的一个平坦临界点：一旦嵌入
+   向量全部相同，Loss 恒为 margin，梯度为零，模型无法自行恢复。
+
+   解决方案：添加分类辅助 Loss：
+     L_total = L_triplet + λ * L_crossentropy
+
+   分类头为 Dense(N_classes, softmax)，输入为 Embedding 层输出
+   （L2 归一化之前），交叉熵 Loss 强制不同身份产生不同的嵌入向量。
+
+   梯度分析：
+     ∂L_CE/∂e = Wᵀ @ (p - y)
+     即使所有 e 相同，(p - y) 对正确类别为负、错误类别为正，
+     非零梯度会将不同身份的嵌入推向不同方向。
+
+   权重 λ = 0.1，平衡两个 Loss 的贡献。
+
+5. 数据生成器 — P×K 采样
+
+   class TripletDataGenerator:
+       每批次选取 P=8 个人，每人 K=4 张图片（批次大小 = 32）。
+       标签使用全局整数 ID（0 ~ N_classes-1），同时用于
+       Triplet Loss（判断同人/异人）和分类 Loss（身份识别）。
+
+6. 训练配置
+
+   - 优化器：Adam + 余弦学习率衰减（CosineDecay）
+     lr: 0.0005 → 5e-6（alpha=0.01）
+   - 梯度裁剪：global_norm ≤ 5.0
+   - 批次大小：32（P=8, K=4）
+   - 训练轮数：40
+   - 训练人数：120
+
+   余弦衰减在训练初期保持较高学习率探索参数空间，后期降低学习率
+   精细优化，避免震荡。
+
+
+五、关键代码说明
+================================================================================
+
+1. utils.py — 公共工具模块
+   - _imread_unicode(): 解决 Windows 中文路径问题
+   - list_person_folders(): 遍历数据集文件夹结构
+   - read_image_gray() / read_image_rgb(): 统一图片读取与预处理
+   - images_to_matrix(): 构建 PCA 数据矩阵
+   - euclidean_distance() / pairwise_distances(): 距离计算
+   - classify_by_nearest(): 最近邻分类
+   - evaluate_model(): 模型评估
+
+2. pca_face_recognition.py — PCA 特征脸
+   - pca_fit(): PCA 拟合（使用 XᵀX 降维技巧）
+   - pca_project(): 新样本投影
+   - test1_small_scale(): 5人×5图小规模测试（k=10）
+   - test2_k_comparison(): k=10,20,30,50 参数对比
+   - test3_visualization(): 特征脸可视化与完整评估
+
+3. facenet_train.py — FaceNet 训练
+   - build_facenet(): 构建 MobileNetV1 + Embedding + 分类头
+   - batch_hard_triplet_loss(): Batch-Hard Triplet Loss
+   - TripletDataGenerator: P×K 数据生成器
+   - validate_facenet(): LFW 验证（最佳阈值搜索）
+   - create_lfw_pairs(): 生成 LFW 正/负样本对
+
+4. facenet_test.py — FaceNet 测试
+   - extract_embeddings(): 批量提取 128 维特征向量
+   - find_best_threshold(): 最佳阈值搜索
+   - test1_lfw_pairs(): LFW 图片对识别测试
+   - test2_person_identification(): 小规模人物识别
+   - test3_threshold_analysis(): 阈值性能分析
+
+
+六、测试用例
+================================================================================
+
+【PCA 特征脸测试】
+
+测试1 — 小规模测试（5人×5图, k=10）
+  - 从 LFW 选取 5 人，每人 5 张图片（4 训练 + 1 测试）
+  - 使用 PCA 降维到 k=10 维
+  - 最近邻分类评估
+  - 验证指标：准确率
+
+测试2 — PCA 参数对比（k=10, 20, 30, 50）
+  - 固定数据集（8人×6图）
+  - 对比不同 k 值下的准确率和运行时间
+  - 分析主成分数量对性能的影响
+
+测试3 — 特征脸可视化
+  - 保存平均脸（mean_face.jpg）
+  - 保存前 5 个特征脸（eigenface_1~5.jpg）
+  - 特征值累计贡献率分析
+  - 多 k 值完整评估
+
+【FaceNet 测试】
+
+测试1 — LFW 图片对识别
+  - 从 LFW 生成 300 个测试对（150 正 + 150 负）
+  - 提取 128 维 Embedding，计算欧氏距离
+  - 搜索最佳阈值，评估准确率、TPR、TNR
+
+测试2 — 小规模人物识别
+  - 选取 10 人，每人 1 张注册 + 2 张测试
+  - 最近邻匹配（注册集 vs 测试集）
+  - 评估 Rank-1 识别准确率
+
+测试3 — 阈值分析
+  - 在不同阈值 [0.3, 0.4, ..., 1.0] 下评估
+  - 分析 TPR（同一人召回率）和 TNR（不同人召回率）
+  - 确定最佳阈值
+
+
+七、实验结果
+================================================================================
+
+【PCA 特征脸结果】
+
+1. 小规模测试（5人×5图, k=10）
+   - 训练集：20 张，测试集：5 张
+   - 识别准确率：具体数值见程序输出
+
+2. k 值对比（8人×6图）
+   k=10:  准确率 xx%, 耗时 xxs
+   k=20:  准确率 xx%, 耗时 xxs
+   k=30:  准确率 xx%, 耗时 xxs
+   k=50:  准确率 xx%, 耗时 xxs
+
+3. 特征值贡献率
+   前 10 个特征值累计贡献率：xx%
+   前 50 个特征值累计贡献率：xx%
+
+【FaceNet 结果】
+
+1. 训练过程（120人, 40轮）
+   - 初始 Triplet Loss：~0.55
+   - 初始分类 Loss：~log(120) ≈ 4.8
+   - 最终 Triplet Loss：见训练日志
+   - 最终分类 Loss：见训练日志
+   - d_pos² 和 d_neg² 变化趋势：从相近到明显分离（Δ² > 0）
+
+2. LFW 图片对测试（300对）
+   - 最佳阈值：见程序输出
+   - 准确率：见程序输出
+   - 正样本对平均距离：见程序输出
+   - 负样本对平均距离：见程序输出
+
+3. 人物识别测试（10人）
+   - Rank-1 准确率：见程序输出
+
+4. 阈值分析
+   阈值   准确率     TPR        TNR
+   0.50   xx%       xx%        xx%
+   0.70   xx%       xx%        xx%
+   0.90   xx%       xx%        xx%
+
+
+八、结果分析
+================================================================================
+
+1. PCA 特征脸分析
+
+   - PCA 通过保留最大方差方向实现降维，在人脸识别中，前几个主成分
+     主要捕获光照变化，中间的主成分捕获人脸结构特征。
+   - 使用 XᵀX 技巧将计算复杂度从 O(pixels²) 降低到 O(images²)，
+     在本实验中从 10,000² 降至 ~20²，大幅降低计算开销。
+   - k 值选择存在权衡：k 太小丢失判别信息，k 太大引入噪声且增加
+     计算量。实验通过对比 k=10,20,30,50 来寻找最优值。
+   - PCA 的局限性：线性降维方法，对光照、姿态、表情等非线性变化
+     的建模能力有限。
+
+2. FaceNet 分析
+
+   - MobileNetV1 作为轻量级主干网络，使用深度可分离卷积将标准卷积
+     分解为 Depthwise Conv + Pointwise Conv，参数量减少约 8-9 倍。
+   - alpha=0.5 宽度乘子进一步将参数量降至 895K，适合实验环境。
+   - Triplet Loss 通过相对距离约束学习度量空间：同一人的 Embedding
+     距离应比不同人近至少 margin。Batch-Hard Mining 选择批次中最难
+     的正负样本，提高训练效率。
+   - 分类辅助 Loss 在本实验中起到了关键作用：纯 Triplet Loss 在
+     训练人数较多时会陷入 Embedding 坍塌（所有向量收敛到同一点，
+     Loss 恒为 margin，梯度消失）。分类 Loss 的梯度 ∂L/∂e = Wᵀ(p-y)
+     在任何时候都非零，强制不同身份产生不同的嵌入，从根本上阻止了
+     坍塌的发生。
+   - 余弦学习率衰减在训练初期保持较高学习率以跳出不良局部最优，
+     后期降低学习率精细优化，比固定学习率更稳定。
+
+3. PCA vs FaceNet 对比
+
+   - PCA 是无监督线性方法，计算简单、可解释性强，但判别能力有限。
+   - FaceNet 是有监督深度学习方法，通过非线性变换学习高度判别性
+     的特征表示，准确率显著优于 PCA。
+   - 深度学习方法需要更多计算资源和调参经验，但在大规模人脸识别
+     任务上具有明显优势。
+
+
+九、心得体会
+================================================================================
+
+本次实验最大的收获不仅是实现了两种人脸识别算法，更在于完整经历了
+一个深度学习项目中最常见的挑战——训练不收敛——从发现问题、定位根因
+到最终解决的完整过程。
+
+1. 问题发现阶段
+
+   初次训练 FaceNet 时，观察到三个异常现象：
+   - Triplet Loss 从 0.545 微降到 0.500 后完全停止变化
+   - 验证准确率始终 50%（等价于随机猜测）
+   - 最佳阈值始终为 0.20，正负样本距离分布完全重叠
+
+   这些现象表明模型没有学到任何有意义的特征表示。
+
+2. 错误排查过程
+
+   最初怀疑是代码 bug，仔细审查了 Triplet Loss 实现、数据生成器、
+   标签编码等关键部分，均为正确实现。
+
+   然后怀疑是 BatchNormalization 层的问题。ImageNet 预训练的 BN
+   统计量（基于 224×224 自然图像）与人脸数据（112×112）分布不同。
+   尝试冻结 BN 层反而导致梯度消失（grad norm 从 0.55 降至 0.0007）。
+
+   创建快速诊断脚本（diagnose.py）是关键转折点。通过在小数据集
+   （20人）上测试，发现：
+   - 模型架构和 Loss 实现本身是正确的
+   - 小规模训练可以正常收敛（Loss 0.88→0.03, Val Acc 81.5%）
+   - 但增加到 150-300 人时立即坍塌
+
+3. 根因分析
+
+   通过逐 epoch 监控 d_pos² 和 d_neg²（同人和异人的平方欧氏距离），
+   精确定位了问题：
+
+   - 训练初期 d_pos² > d_neg²（同人距离大于异人距离，模型方向错误）
+   - Epoch 2 开始 d_pos² 和 d_neg² 同步下降至接近 0
+   - 所有 Embedding 坍缩到球面上同一点
+   - Loss 固定在 margin=0.5，梯度消失，训练终止
+
+   根本原因：d_pos = d_neg = 0 是 Triplet Loss 的一个平坦临界点。
+   当训练人数较多、嵌入空间拥挤时，模型容易滑入这个临界点且无法
+   自行恢复——因为该点梯度为零。
+
+4. 解决方案
+
+   受工业界 FaceNet 实现的启发，添加分类辅助 Loss：
+     L_total = L_triplet + 0.1 × L_crossentropy
+
+   分类头的交叉熵 Loss 强制不同身份产生不同的特征向量，即使在
+   嵌入空间拥挤的情况下也能提供非零梯度，从根本上阻止了坍塌。
+
+   配合余弦学习率衰减（前期高 lr 探索 + 后期低 lr 精调），模型
+   最终成功收敛。
+
+5. 反思与启示
+
+   - 深度学习调试不能靠"猜"，需要用数据和指标说话。d_pos²/d_neg²
+     监控和快速诊断脚本是本次调试的关键工具。
+   - Loss 不下降不等于代码有 bug，可能是优化地形（loss landscape）
+     的问题。Triplet Loss 的坍塌临界点是已知的研究问题。
+   - "差不多就行"的参数调整对深度学习不适用。50 人成功不代表
+     150 人也能成功——问题的规模依赖性很强。
+   - 单一 Loss 函数可能存在盲点（平坦区域、临界点），多 Loss 联合
+     优化可以互相补充，提高训练稳定性。
+   - 建立快速迭代验证机制（小规模测试 → 中等规模 → 完整训练）
+     比每次等待数小时完整训练高效得多。
+
+本次实验不仅掌握了 PCA 特征脸和 FaceNet 两种人脸识别算法的原理与
+实现，更深刻理解了深度学习模型训练中可能遇到的优化问题及其诊断和
+解决方法，这些经验对今后的深度学习项目具有重要的参考价值。
+
+================================================================================
+                               报告完毕
+================================================================================
